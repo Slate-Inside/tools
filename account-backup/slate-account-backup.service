@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the Slate account server (database + server.env)
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/slate-account-backup
+Nice=10
+IOSchedulingClass=idle

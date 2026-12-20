@@ -1,0 +1,44 @@
+#!/bin/bash
+# Nightly backup of the Slate account server: the database plus its
+# server.env (the TOTP_KEY that 2FA secrets in the database are encrypted
+# with), in one file encrypted to the "SlateOS backups" key. Only its public
+# half is on this machine: the private half lives in the key backup (USB +
+# Drive), so a stolen copy of a backup is unreadable.
+#
+# Kept 30 days in /var/backups/slate-account, and copied to a private R2
+# bucket when /etc/slate-backup/r2.env exists (R2_ACCOUNT_ID,
+# R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET).
+#
+# Restore: see restore.md next to this script in Slate-Inside/tools.
+set -euo pipefail
+umask 077
+out_dir=/var/backups/slate-account
+key=/etc/slate-backup/backup-key.asc
+keep_days=30
+mkdir -p "$out_dir"
+stamp=$(date -u +%Y%m%d-%H%M%S)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+runuser -u postgres -- pg_dump -Fc -d slate_account > "$work/slate_account.dump"
+cp /etc/slate-account/server.env "$work/server.env"
+file="$out_dir/slate-account-$stamp.tar.gpg"
+tar -C "$work" -c slate_account.dump server.env \
+  | gpg --batch --quiet --homedir "$work" --trust-model always \
+        --recipient-file "$key" --encrypt -o "$file.part"
+mv "$file.part" "$file"
+find "$out_dir" -name 'slate-account-*.tar.gpg' -mtime +"$keep_days" -delete
+echo "saved $file ($(du -h "$file" | cut -f1))"
+
+if [ -f /etc/slate-backup/r2.env ]; then
+    set -a; . /etc/slate-backup/r2.env; set +a
+    export RCLONE_CONFIG=/dev/null RCLONE_CONFIG_R2_TYPE=s3 RCLONE_CONFIG_R2_PROVIDER=Cloudflare \
+           RCLONE_CONFIG_R2_REGION=auto RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true \
+           RCLONE_CONFIG_R2_ENDPOINT="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+           RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+           RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
+    rclone copy --retries 5 "$file" "r2:$R2_BUCKET/account/"
+    rclone delete --min-age "${keep_days}d" "r2:$R2_BUCKET/account/"
+    echo "copied to R2 bucket $R2_BUCKET"
+else
+    echo "no /etc/slate-backup/r2.env: kept on this machine only"
+fi
