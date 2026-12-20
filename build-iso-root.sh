@@ -183,7 +183,7 @@ apt-get update -q || fail "apt-get update"
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
     mmdebstrap xorriso squashfs-tools mtools dosfstools ubuntu-keyring \
     dpkg-dev debhelper fakeroot curl ca-certificates cargo rustc xz-utils \
-    zstd git python3 $([ "$mode" = full ] && echo podman fuse-overlayfs uidmap) ||
+    zstd git python3 $([ "$mode" = full ] && echo podman fuse-overlayfs uidmap nftables) ||
     echo "apt-get reported an error (it can come from another package on this PC that"\
          "is already broken, such as a DKMS module); checking the tools themselves"
 missing=""
