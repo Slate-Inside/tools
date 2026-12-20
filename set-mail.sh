@@ -1,9 +1,9 @@
 #!/bin/bash
-# Lets this machine send mail as bonjour@slateinside.com, for the account
+# Lets this machine send mail as no-reply@slateinside.com, for the account
 # server (sign-up codes, password resets), through Brevo's SMTP relay.
 # Asks for the Brevo SMTP login and SMTP key in dialog boxes and writes
 # /etc/msmtprc (root:msmtp 0640). slateinside.com must be authenticated in
-# Brevo (Senders, Domains & Dedicated IPs), with bonjour@ as a sender.
+# Brevo (Senders, Domains & Dedicated IPs), (any address on it can send).
 set -euo pipefail
 title="SlateOS mail (Brevo)"
 login=$(kdialog --title "$title" --inputbox "Brevo SMTP login (SMTP & API > SMTP, looks like 1234ab@smtp-brevo.com)" 2>/dev/null) || exit 1
@@ -26,7 +26,7 @@ host smtp-relay.brevo.com
 port 587
 user $login
 password $key
-from bonjour@slateinside.com
+from no-reply@slateinside.com
 allow_from_override off
 
 account default : brevo
