@@ -20,7 +20,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(HERE)
 
-DOMAIN = "slateos.invalid"          # change later with slate-tools/set-domain.sh
+DOMAIN = "slateinside.com"
 GITHUB_ORG = "Slate-Inside"
 
 SKIP_DIRS = {".git", "slate-tools", "node_modules", "__pycache__"}
