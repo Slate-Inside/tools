@@ -15,9 +15,13 @@ for v in "$account" "$bucket" "$key_id" "$secret"; do [ -n "$v" ] || { kdialog -
 export RCLONE_CONFIG=/dev/null RCLONE_CONFIG_R2_TYPE=s3 RCLONE_CONFIG_R2_PROVIDER=Cloudflare RCLONE_CONFIG_R2_REGION=auto \
        RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true RCLONE_CONFIG_R2_ENDPOINT="https://$account.r2.cloudflarestorage.com" \
        RCLONE_CONFIG_R2_ACCESS_KEY_ID="$key_id" RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$secret"
-if ! echo ok | rclone rcat --retries 3 "r2:$bucket/account/.keys-check" 2>/dev/null; then
+# a real file, not "rclone rcat": rclone 1.60's streaming upload gets 501 from R2
+check=$(mktemp); echo ok > "$check"
+if ! rclone copyto --retries 3 "$check" "r2:$bucket/account/.keys-check" 2>/dev/null; then
+    rm -f "$check"
     kdialog --error "Those keys can't write to bucket '$bucket'. Check the token has 'Object Read & Write' on that bucket. Nothing was saved."; exit 1
 fi
+rm -f "$check"
 rclone deletefile "r2:$bucket/account/.keys-check" 2>/dev/null || true
 tmp=$(mktemp); chmod 600 "$tmp"
 printf 'R2_ACCOUNT_ID=%s\nR2_ACCESS_KEY_ID=%s\nR2_SECRET_ACCESS_KEY=%s\nR2_BUCKET=%s\n' "$account" "$key_id" "$secret" "$bucket" > "$tmp"
