@@ -9,7 +9,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 [ -d "$root/private-keys" ] || { echo "no private-keys folder in $root" >&2; exit 1; }
-dest=$(kdialog --title "SlateOS key backup" --getexistingdirectory /media 2>/dev/null) || { echo cancelled; exit 1; }
+dest=$(kdialog --title "SlateOS key backup" --getexistingdirectory "/run/media/$USER" 2>/dev/null) || { echo cancelled; exit 1; }
 p1=$(kdialog --title "SlateOS key backup" --password "Choose a passphrase for the backup (write it on paper)" 2>/dev/null) || { echo cancelled; exit 1; }
 p2=$(kdialog --title "SlateOS key backup" --password "Type the same passphrase again" 2>/dev/null) || { echo cancelled; exit 1; }
 [ -n "$p1" ] && [ "$p1" = "$p2" ] || { kdialog --error "The two passphrases are not the same (or empty). Nothing was saved."; exit 1; }
