@@ -43,6 +43,8 @@ RULES = [
     (r"RayeLinux", "SlateOS"),
     (r"Rayelinux", "Slateos"),
     (r"rayelinux", "slateos"),
+    # the org's GitHub Pages host, also where it is written as a regex
+    (r"raye-linux(\\?\.github\\?\.(io|example))", GITHUB_ORG.lower() + r"\1"),
     (r"raye-linux", "slateos"),
     (r"raye_linux", "slateos"),
     (r"RAYE_LINUX", "SLATEOS"),
