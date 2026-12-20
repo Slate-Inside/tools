@@ -4,7 +4,11 @@
 # hand: slate-tools/build-iso.sh opens the status window, which starts it.
 #
 #   build-iso-root.sh test    no Wine/Proton (empty stand-ins), a few hours
-#   build-iso-root.sh full    everything (needs WINE_DEBS and PROTON_DEBS)
+#   build-iso-root.sh full    everything: also builds slate-wine and Slate
+#                             Proton (a day on a laptop, ~70 GB of disk at
+#                             the peak; each work tree is deleted once its
+#                             package is made). Made packages are reused on
+#                             a restart: $WORK/wine-out, $WORK/proton-out.
 #
 # Never edit this file in place while a build runs: bash reads it as it goes.
 # Write a new copy and mv it over (the running build keeps the old one).
@@ -26,7 +30,8 @@ DESKROOT=$WORK/desktop-root
 # btrfs only swaps from a subvolume nothing snapshots: this PC keeps one at
 # /swap (@swap). Elsewhere, any directory that is not btrfs.
 if [ -d /swap ]; then SWAP=/swap/slate-build-swap; else SWAP=/var/tmp/slate-build-swap; fi
-JOBS=${JOBS:-3}
+JOBS=${JOBS:-3}   # the compiled apps link with LTO: more jobs run out of memory here
+# Wine and Proton compile without LTO: they get more (6 and 5)
 # who started it: sudo says SUDO_USER, the password dialog (pkexec) PKEXEC_UID
 real_user=${SUDO_USER:-}
 [ -z "$real_user" ] && [ -n "${PKEXEC_UID:-}" ] && real_user=$(id -nu "$PKEXEC_UID")
@@ -52,6 +57,14 @@ STAGES=(
   "desktop|Compiling the SlateOS desktop (KDE)|200"
   "iso|Building SlateOS packages and the ISO|120"
 )
+if [ "$mode" = full ]; then
+    # Wine and Proton go before the ISO, which needs their packages
+    STAGES=("${STAGES[@]:0:5}"
+      "wine|Compiling Wine (Windows programs)|210"
+      "proton|Compiling Slate Proton (games)|540"
+      "iso|Building SlateOS packages and the ISO (with their tests)|420")
+fi
+ISO_STAGE=$((${#STAGES[@]} - 1))
 started=$(date +%s)
 
 status() {  # status <stage index> <state> [detail]
@@ -170,7 +183,7 @@ apt-get update -q || fail "apt-get update"
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
     mmdebstrap xorriso squashfs-tools mtools dosfstools ubuntu-keyring \
     dpkg-dev debhelper fakeroot curl ca-certificates cargo rustc xz-utils \
-    zstd git python3 ||
+    zstd git python3 $([ "$mode" = full ] && echo podman fuse-overlayfs uidmap) ||
     echo "apt-get reported an error (it can come from another package on this PC that"\
          "is already broken, such as a DKMS module); checking the tools themselves"
 missing=""
@@ -266,16 +279,81 @@ else
     umount "$DESKROOT/dev/pts" "$DESKROOT/proc"
 fi
 
-# 6. iso ---------------------------------------------------------------------
-stage 5
-status 5 running "starting iso/build.sh"
+# 6. wine and 7. proton (full build only) ----------------------------------
+WINE_OUT=$WORK/wine-out
+PROTON_OUT=$WORK/proton-out
+in_deskroot() {  # in_deskroot <command>: a shell in the build system, network on
+    cp -L /etc/resolv.conf "$DESKROOT/etc/resolv.conf"
+    mountpoint -q "$DESKROOT/proc" || mount -t proc proc "$DESKROOT/proc"
+    mountpoint -q "$DESKROOT/dev/pts" || \
+        mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts "$DESKROOT/dev/pts"
+    chroot "$DESKROOT" /usr/bin/env -i HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive \
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin JOBS="$JOBS" sh -ec "$1"
+}
+if [ "$mode" = full ]; then
+    stage 5
+    mkdir -p "$WINE_OUT"
+    if ls "$WINE_OUT"/slate-wine_*.deb >/dev/null 2>&1; then
+        echo "slate-wine already built, reused: $(ls "$WINE_OUT"/slate-wine_*.deb)"
+    else
+        rm -rf "$DESKROOT/build/wine" "$DESKROOT/build/wine-work"
+        mkdir -p "$DESKROOT/build"
+        cp -a "$src/wine" "$DESKROOT/build/wine"
+        rm -rf "$DESKROOT/build/wine/out" "$DESKROOT/build/wine/work"
+        status 5 running "installing Wine's build dependencies"
+        in_deskroot "apt-get update -q; apt-get build-dep -y -q /build/wine" \
+            || fail "installing Wine's build dependencies"
+        status 5 running "compiling Wine and DXVK"
+        in_deskroot "cd /build/wine && JOBS=${WINE_JOBS:-6} WORK=/build/wine-work ./build.sh" || fail "compiling Wine (see the log)"
+        cp "$DESKROOT"/build/wine/out/slate-wine*.deb "$WINE_OUT/" || fail "no slate-wine package came out"
+        # the tree is several GB: Proton needs the room
+        rm -rf "$DESKROOT/build/wine" "$DESKROOT/build/wine-work"
+    fi
+
+    stage 6
+    mkdir -p "$PROTON_OUT"
+    if ls "$PROTON_OUT"/slate-proton_*.deb >/dev/null 2>&1; then
+        echo "Slate Proton already built, reused: $(ls "$PROTON_OUT"/slate-proton_*.deb)"
+    else
+        pw=$WORK/proton-work
+        pkg=$src/iso/packages/slate-proton
+        if [ ! -f "$pw/build/slate-proton.tar.gz" ]; then
+            status 6 running "compiling GE-Proton in the Proton SDK container"
+            JOBS=${PROTON_JOBS:-5} "$pkg/build-ge.sh" build "$pw" || fail "compiling Slate Proton (see the log)"
+        fi
+        # a fresh build never matches another machine's archives byte for
+        # byte: record this build's checksums (commit upstream.sha512 after)
+        (cd "$pw/build" && sha512sum slate-proton.tar.gz slate-proton-licenses.tar.gz) > "$pkg/upstream.sha512.new" \
+            && mv "$pkg/upstream.sha512.new" "$pkg/upstream.sha512" || fail "recording Proton's checksums"
+        chown "$real_user": "$pkg/upstream.sha512" 2>/dev/null
+        status 6 running "making the slate-proton package"
+        rm -rf "$DESKROOT/build/slate-proton"
+        cp -a "$pkg" "$DESKROOT/build/slate-proton"
+        mkdir -p "$DESKROOT/build/slate-proton/upstream"
+        cp "$pw/build/slate-proton.tar.gz" "$pw/build/slate-proton-licenses.tar.gz" \
+            "$DESKROOT/build/slate-proton/upstream/" || fail "copying Proton's archives"
+        in_deskroot "apt-get build-dep -y -q /build/slate-proton && cd /build/slate-proton && dpkg-buildpackage -b -us -uc" \
+            || fail "making the slate-proton package (see the log)"
+        cp "$DESKROOT"/build/slate-proton_*.deb "$PROTON_OUT/" || fail "no slate-proton package came out"
+        # keep the two archives, drop the ~60 GB work tree before the ISO
+        mkdir -p "$WORK/proton-archives"
+        cp "$pw/build/slate-proton.tar.gz" "$pw/build/slate-proton-licenses.tar.gz" "$WORK/proton-archives/"
+        rm -rf "$pw" "$DESKROOT/build/slate-proton" "$DESKROOT"/build/slate-proton_*
+    fi
+    for m in "$DESKROOT/dev/pts" "$DESKROOT/proc"; do mountpoint -q "$m" && umount "$m"; done
+fi
+
+# 8. iso ---------------------------------------------------------------------
+stage $ISO_STAGE
+status $ISO_STAGE running "starting iso/build.sh"
 extra=()
 [ "$mode" = test ] && extra=(TEST_IMAGE=1)
+[ "$mode" = full ] && extra=(WINE_DEBS="$WINE_OUT" PROTON_DEBS="$PROTON_OUT")
 env "${extra[@]}" LOCAL_REPO=1 DESKTOP_DEBS="$deskout" WORK="$WORK/iso" \
     OUT="$src/iso/out" "$src/iso/build.sh" all || fail "iso/build.sh (see the log)"
 chown -R "$real_user": "$src/iso/out" 2>/dev/null
 
 iso=$(ls -t "$src"/iso/out/*.iso 2>/dev/null | head -1)
 cleanup
-status 5 done "$iso"
+status $ISO_STAGE done "$iso"
 echo "######## DONE: $iso"
