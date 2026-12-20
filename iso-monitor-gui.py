@@ -266,7 +266,8 @@ def control_request(word):
 
 
 def build_running():
-    return subprocess.run(["pgrep", "-f", "build-iso-root.sh"],
+    # pretest.sh: the apps compiled and tested one by one before a restart
+    return subprocess.run(["pgrep", "-f", "build-iso-root.sh|/pretest.sh"],
                           stdout=subprocess.DEVNULL).returncode == 0
 
 
