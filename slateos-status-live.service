@@ -1,0 +1,19 @@
+[Unit]
+Description=SlateOS live status checks (every 30 s, to dl.slateinside.com/status/live.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/slate-status/live.py
+EnvironmentFile=/var/lib/slate-release/r2.env
+Environment=PYTHONUNBUFFERED=1
+StateDirectory=slate-status
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
