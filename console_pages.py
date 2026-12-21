@@ -9,6 +9,7 @@ anything: the console watches, the tools act.
 import glob
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -458,15 +459,34 @@ class ConsolePages:
                 f"{dot(WARN)}  <b>{esc(st.get('app'))} {esc(st.get('version'))}</b>: {esc(st.get('message'))}\n"
                 f"<span alpha='70%'>step: {esc(st.get('label', st.get('step')))} · started {ago(st.get('started'))}"
                 f" · channels: {esc(st.get('channels'))}</span>")
-            self.ship_bar.set_fraction(i / (len(steps) - 1))
-            self.ship_bar.set_text(f"step {i + 1} of {len(steps) - 1}")
-            self.ship_bar.show()
             tail = ""
             try:
-                with open(st.get("log", ""), errors="replace") as f:
-                    tail = "".join(f.readlines()[-6:])
+                with open(st.get("log", ""), "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 200000))
+                    lines = f.read().decode("utf-8", "replace").splitlines()
+                tail = "\n".join(lines[-6:])
             except OSError:
-                pass
+                lines = []
+            frac, text = i / (len(steps) - 1), f"step {i + 1} of {len(steps) - 1}"
+            if st.get("step") == "build":
+                # compiling shows "[ 42%]"; the tests show "12/40 Test" or pytest's "[ 30%]"
+                pct, phase = None, "compiling"
+                for line in reversed(lines):
+                    m = re.match(r"^\s*(\d+)/(\d+) Test", line)
+                    if m:
+                        pct, phase = 100 * int(m.group(1)) // int(m.group(2)), "testing"
+                        break
+                    m = re.match(r"^\[ *(\d+)%\]", line)
+                    if m:
+                        pct = int(m.group(1))
+                        break
+                if pct is not None:
+                    frac += pct / 100 / (len(steps) - 1)
+                    text += f" · {phase} {pct}%"
+            self.ship_bar.set_fraction(min(1.0, frac))
+            self.ship_bar.set_text(text)
+            self.ship_bar.show()
             self.ship_log.set_text(tail.strip()[-900:])
         else:
             last = st or {}
