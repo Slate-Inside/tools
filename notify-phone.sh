@@ -1,16 +1,29 @@
 #!/bin/bash
-# Sends one short line to the phone through ntfy.sh.
+# Sends one short line to the phone.
 #   notify-phone.sh "ISO built" [title] [priority 1-5] [tags]
-# The channel name lives in ~/.config/slate-notify/topic (not in the repo):
-# anyone who knows it can read what is sent, so it is long and random, and
-# nothing private is ever sent.
-topic_file=${SLATE_NOTIFY_TOPIC_FILE:-/home/will/.config/slate-notify/topic}
-[ -r "$topic_file" ] || { echo "no topic file at $topic_file" >&2; exit 1; }
-topic=$(tr -d ' \n' < "$topic_file")
+# Bark (iPhone) when ~/.config/slate-notify/bark holds a key, else ntfy.sh
+# with the channel in ~/.config/slate-notify/topic. Keys stay out of the
+# repo, and nothing private is ever sent.
+dir=${SLATE_NOTIFY_DIR:-/home/will/.config/slate-notify}
 msg=${1:?message}
 title=${2:-SlateOS}
 prio=${3:-3}
 tags=${4:-}
+if [ -r "$dir/bark" ]; then
+    key=$(tr -d ' \n' < "$dir/bark")
+    case $prio in
+        1|2) level=passive ;;
+        5) level=timeSensitive ;;
+        *) level=active ;;
+    esac
+    body=$(python3 -c 'import json,sys; print(json.dumps({"device_key":sys.argv[1],"title":sys.argv[2],"body":sys.argv[3],"level":sys.argv[4],"group":"SlateOS"}))' \
+        "$key" "$title" "$msg" "$level")
+    curl -fsS -m 20 -o /dev/null -H 'Content-Type: application/json; charset=utf-8' \
+        --data-binary @- https://api.day.app/push <<<"$body"
+    exit $?
+fi
+[ -r "$dir/topic" ] || { echo "no Bark key or ntfy topic in $dir" >&2; exit 1; }
+topic=$(tr -d ' \n' < "$dir/topic")
 curl -fsS -m 20 -o /dev/null \
     -H "Title: $title" -H "Priority: $prio" ${tags:+-H "Tags: $tags"} \
     --data-binary "$msg" "https://ntfy.sh/$topic"
