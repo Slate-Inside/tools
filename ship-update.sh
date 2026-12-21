@@ -49,6 +49,9 @@ os.replace(tmp, os.path.join(d, "ship-status.json"))
 PY
 }
 die() { echo "ship-update: $*" >&2; notify "❌ Update failed: $*" 5
+        # the work folder is removed on exit: keep the build log of a failure
+        [ -n "${log:-}" ] && [ -f "$log" ] && cp "$log" "$cstate/failed-${app:-x}.log" 2>/dev/null \
+            && echo "build log kept: $cstate/failed-${app:-x}.log" >&2
         [ -n "${app:-}" ] && ship_status failed "Failed" failed "$*"; exit 1; }
 started=$(date +%s)
 
@@ -124,6 +127,11 @@ dist=$(sed -n '1s/^[^)]*) \([^;]*\);.*/\1/p' "$dir/debian/changelog")
 new=$(python3 -c "
 import re,sys; v=sys.argv[1]; m=re.search(r'(\d+)(\D*)$', v)
 print(v[:m.start(1)] + str(int(m.group(1))+1) + m.group(2))" "$old")
+# a version written by hand and not published yet is shipped as it is
+first=$(sed -n 's/^Package: *//p' "$dir/debian/control" | head -1)
+if ! ls "$master/${first}_${old#*:}_"*.deb >/dev/null 2>&1 && [ -d "$master" ]; then
+    new=$old; keep_entry=1
+fi
 say "$src: $old -> $new"
 ship_status version "Raising the version"
 notify "🔧 Building $app $new: $msg" 2
@@ -134,7 +142,7 @@ entry="$src ($new) $dist; urgency=medium
 
  -- SlateOS Team <bonjour@slateinside.com>  $(date -R)
 "
-{ printf '%s\n' "$entry"; cat "$dir/debian/changelog"; } > "$work/$app/debian/changelog"
+[ -n "${keep_entry:-}" ] || { printf '%s\n' "$entry"; cat "$dir/debian/changelog"; } > "$work/$app/debian/changelog"
 
 # --------------------------------------------------------------- 2. build
 log=$work/build.log
