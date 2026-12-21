@@ -27,7 +27,15 @@ title=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["title"]
 [ -n "${SLATE_RELEASE_WITH_SHIP:-}" ] || ! pgrep -f 'ship-update.sh' >/dev/null \
     || die "an update is still being shipped: wait for it (or SLATE_RELEASE_WITH_SHIP=1)"
 
+# the Slate Console's upload bar counts from these marks
+mark() { python3 -c 'import json,sys,time
+tx = sum(int(l.split(":",1)[1].split()[8]) for l in open("/proc/net/dev").readlines()[2:] if l.split(":")[0].strip() != "lo")
+json.dump({"target": sys.argv[1], "t0": time.time(), "tx0": tx, "size": int(sys.argv[2])}, open(sys.argv[3], "w"))' \
+    "$1" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["size"])' "$dir/release.json")" \
+    "$HOME/.local/state/slate/upload.json" 2>/dev/null || true; }
+
 # 1. dl.slateinside.com
+mark dl.slateinside.com
 notify "🚀 $title: uploading the ISO to dl.slateinside.com (~10 min)"
 (cd "$tools" && sudo ./publish-r2 all) | tail -3 || die "upload to dl.slateinside.com failed"
 code=$(curl -s -o /dev/null -w '%{http_code}' -I -m 30 "https://dl.slateinside.com/iso/$rel/$iso")
@@ -41,6 +49,7 @@ notes=$dir/release-notes-$rel.md
 [ -f "$dir/release-notes-$rel.fr.md" ] && files+=("$dir/release-notes-$rel.fr.md")
 [ -f "$notes" ] && files+=("$notes")
 notify "🚀 $title: uploading the GitHub release (~15 min)"
+mark "GitHub release"
 have=$("$gh" release view "$tag" -R Slate-Inside/releases --json assets -q '.assets[] | "\(.name) \(.size)"' 2>/dev/null || true)
 missing=0
 for f in "${files[@]}"; do

@@ -315,8 +315,13 @@ def collect_release():
     gh_ok = False
     if rc == 0:
         try:
-            gh_ok = len(json.loads(out).get("assets", [])) >= len(rel.get("parts", [])) + 2
-        except ValueError:
+            have = {a["name"]: a for a in json.loads(out).get("assets", [])}
+            # every part fully there, at its size: a release appears before its files finish
+            gh_ok = bool(rel.get("parts")) and all(
+                have.get(p["name"], {}).get("size") == p["size"]
+                and have.get(p["name"], {}).get("state", "uploaded") == "uploaded"
+                for p in rel["parts"]) and "SHA256SUMS" in have
+        except (ValueError, KeyError, TypeError):
             pass
     gh_busy = run(["pgrep", "-f", "gh release (create|upload)"])[0] == 0
     steps.append(("GitHub release (backup download)", OK if gh_ok else WARN if gh_busy else IDLE,
@@ -332,8 +337,31 @@ def collect_release():
     if not page_ok:
         left += 240
 
-    return {"version": ver, "title": rel.get("title", ver), "steps": steps, "left": left,
+    return {"version": ver, "title": rel.get("title", ver), "steps": steps, "left": left, "size": size,
             "live": all(s[1] == OK for s in steps)}
+
+
+def tx_bytes():
+    """Bytes this laptop has sent, all interfaces but loopback (no root needed)."""
+    total = 0
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f.readlines()[2:]:
+                name, _, rest = line.partition(":")
+                if name.strip() != "lo":
+                    total += int(rest.split()[8])
+    except (OSError, ValueError, IndexError):
+        pass
+    return total
+
+
+def upload_target():
+    """Which release upload is running now, if any."""
+    if run(["pgrep", "-f", r"rclone copyto .*\.iso"], timeout=3)[0] == 0:
+        return "dl.slateinside.com"
+    if run(["pgrep", "-f", "gh release (create|upload)"], timeout=3)[0] == 0:
+        return "GitHub release"
+    return None
 
 # ------------------------------------------------------------- widgets
 class StatusList(Gtk.Box):
@@ -410,8 +438,12 @@ class ConsolePages:
         self.rel_bar = Gtk.ProgressBar(show_text=True)
         self.rel_steps = StatusList("Steps", "each one checked for real every minute")
         top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for w in (self.rel_head, self.rel_eta, self.rel_bar):
+        self.up_label = Gtk.Label(xalign=0)
+        self.up_bar = Gtk.ProgressBar(show_text=True)
+        for w in (self.rel_head, self.rel_eta, self.rel_bar, self.up_label, self.up_bar):
             top.pack_start(w, False, False, 0)
+        self.upload = None          # {"target", "t0", "tx0", "size", "samples"}
+        self.release_size = 0
         stack.add_titled(scrolled([top, self.rel_steps]), "release", "Release")
         self.rel_head.set_text("Release")
         self.rel_eta.set_text("checking…")
@@ -449,8 +481,54 @@ class ConsolePages:
         lab.set_markup(f"<b>{esc(text)}</b>")
         return lab
 
+    def refresh_upload(self):
+        """The ISO upload: bytes sent since it began, speed, time left."""
+        target = upload_target()
+        if not target:
+            self.upload = None
+            self.up_label.hide()
+            self.up_bar.hide()
+            return
+        now, tx = time.time(), tx_bytes()
+        if not self.upload or self.upload["target"] != target:
+            # where the upload began: written by publish-release.sh, or by the
+            # first console that saw it, so a restarted console keeps the count
+            mark = os.path.join(STATE, "upload.json")
+            try:
+                with open(mark) as f:
+                    m = json.load(f)
+                if m.get("target") != target or now - m.get("t0", 0) > 6 * 3600:
+                    raise ValueError
+            except (OSError, ValueError):
+                m = {"target": target, "t0": now, "tx0": tx, "size": self.release_size or 3e9}
+                try:
+                    with open(mark, "w") as f:
+                        json.dump(m, f)
+                except OSError:
+                    pass
+            self.upload = dict(m, samples=[])
+        u = self.upload
+        u["samples"] = [x for x in u["samples"] if now - x[0] < 15] + [(now, tx)]
+        sent = max(0, tx - u["tx0"])
+        t_old, tx_old = u["samples"][0]
+        rate = (tx - tx_old) / (now - t_old) if now - t_old > 1 else 0
+        frac = min(0.99, sent / u["size"]) if u["size"] else 0
+        if rate < 50000 and sent < 5e6:
+            text = "getting ready (reading the file)"
+        else:
+            left = (u["size"] - sent) / rate if rate > 0 else 0
+            text = (f"{sent / 1e9:.2f} of {u['size'] / 1e9:.2f} GB · {rate / 1e6:.1f} MB/s · "
+                    + (f"about {left / 60:.0f} min left" if left >= 60 else f"{left:.0f} s left"))
+        self.up_label.set_markup(f"<b>Uploading the ISO to {esc(target)}</b>  "
+                                 f"<span alpha='65%'>measured from what this laptop sends, since the console saw it start</span>")
+        self.up_bar.set_fraction(frac)
+        self.up_bar.set_text(text)
+        self.up_label.show()
+        self.up_bar.show()
+
     # every 2 s: files on this disk only
     def refresh_local(self):
+        self.refresh_upload()
         st, hist = read_ship()
         steps = ["version", "build", "packages", "sign", "upload", "mirror", "commit", "done"]
         if st and st.get("state") == "running":
@@ -553,6 +631,7 @@ class ConsolePages:
         self.web.set_rows(data["web"])
         rel = data.get("release")
         if isinstance(rel, dict):
+            self.release_size = rel.get("size", 0)
             done = sum(1 for x in rel["steps"] if x[1] == OK)
             self.rel_head.set_text(f"{rel['title']}: " + ("live 🎉" if rel["live"] else "on its way"))
             if rel["live"]:
