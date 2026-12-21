@@ -9,6 +9,10 @@ msg=${1:?message}
 title=${2:-SlateOS}
 prio=${3:-3}
 tags=${4:-}
+# the Slate Console's Activity page lists every push
+state=${XDG_STATE_HOME:-/home/will/.local/state}/slate
+mkdir -p "$state" 2>/dev/null && printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$title" "${msg//$'\n'/ }" "$prio" >> "$state/activity.log" 2>/dev/null
+[ "$(id -u)" = 0 ] && chown -R will:will "$state" 2>/dev/null
 if [ -r "$dir/bark" ]; then
     key=$(tr -d ' \n' < "$dir/bark")
     case $prio in

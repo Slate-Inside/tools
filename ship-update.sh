@@ -28,7 +28,29 @@ master=/srv/publish/debs
 devroot=/srv/resolute-dev
 notify() { "$here/notify-phone.sh" "$1" "SlateOS update" "${2:-3}" >/dev/null 2>&1 || true; }
 say() { printf '\n\033[1;37m==>\033[0m %s\n' "$*"; }
-die() { echo "ship-update: $*" >&2; notify "❌ Update failed: $*" 5; exit 1; }
+# the Slate Console's Updates page reads these
+cstate=$HOME/.local/state/slate; mkdir -p "$cstate"
+ship_status() {  # step label [state]
+    python3 - "$cstate" "$1" "$2" "${3:-running}" "${app:-}" "${new:-}" "${msg:-}" "${channels:-}" "${log:-}" "${started:-0}" "${4:-}" <<'PY' 2>/dev/null || true
+import json, os, sys, time
+d, step, label, state, app, ver, msg, ch, log, started, err = sys.argv[1:]
+st = {"step": step, "label": label, "state": state, "app": app, "version": ver, "message": msg,
+      "channels": ch, "log": log, "started": int(started or 0) or int(time.time())}
+if state != "running":
+    st["ended"] = int(time.time())
+    if err:
+        st["error"] = err
+    with open(os.path.join(d, "ships.jsonl"), "a") as f:
+        f.write(json.dumps(st) + "\n")
+tmp = os.path.join(d, "ship-status.json.new")
+with open(tmp, "w") as f:
+    json.dump(st, f)
+os.replace(tmp, os.path.join(d, "ship-status.json"))
+PY
+}
+die() { echo "ship-update: $*" >&2; notify "❌ Update failed: $*" 5
+        [ -n "${app:-}" ] && ship_status failed "Failed" failed "$*"; exit 1; }
+started=$(date +%s)
 
 [ "$(id -u)" != 0 ] || { echo "run as your normal user, not with sudo" >&2; exit 1; }
 # no terminal (started from a menu or by Claude): ask for the password in a box
@@ -103,6 +125,7 @@ new=$(python3 -c "
 import re,sys; v=sys.argv[1]; m=re.search(r'(\d+)(\D*)$', v)
 print(v[:m.start(1)] + str(int(m.group(1))+1) + m.group(2))" "$old")
 say "$src: $old -> $new"
+ship_status version "Raising the version"
 notify "🔧 Building $app $new: $msg" 2
 cp -a "$dir" "$work/$app"
 entry="$src ($new) $dist; urgency=medium
@@ -116,6 +139,7 @@ entry="$src ($new) $dist; urgency=medium
 # --------------------------------------------------------------- 2. build
 log=$work/build.log
 say "Building and testing $app (log: $log)"
+ship_status build "Building and testing"
 if [ $where = host ]; then
     # as root, like the full build: these two packages' tests read the PC's own dpkg state as root
     sudo sh -c "cd '$work/$app' && dpkg-buildpackage -b -us -uc -tc" > "$log" 2>&1 \
@@ -153,6 +177,7 @@ notify "✅ $app $new built, all tests passed" 2
 
 # ---------------------------------------------------- 3. swap the packages
 say "New packages"
+ship_status packages "Swapping in the new packages"
 staged=$work/debs; mkdir -p "$staged"; cp "$master"/*.deb "$staged/"
 for f in "$work/new"/*.deb; do
     p=$(dpkg-deb -f "$f" Package); a=$(dpkg-deb -f "$f" Architecture)
@@ -166,22 +191,27 @@ if [ $dry = 1 ]; then
     say "Dry run: what the stable channel would change"
     (cd "$tools" && sudo ./publish-repo --debs "$staged" --suite resolute --dry-run) | tail -20
     notify "🧪 Dry run of $app $new done, nothing published" 2
+    ship_status done "Dry run, nothing published" done
     echo "dry run: nothing was published or committed"; exit 0
 fi
 for s in $suites; do
     say "Signing channel $s"
+    ship_status sign "Signing channel $s"
     (cd "$tools" && sudo ./publish-repo --debs "$staged" --suite "$s") | tail -3 \
         || die "signing the $s channel failed"
 done
 sudo find "$master" -maxdepth 1 -name '*.deb' -delete
 sudo cp "$staged"/*.deb "$master/"
 say "Uploading to dl.slateinside.com"
+ship_status upload "Uploading to dl.slateinside.com"
 (cd "$tools" && sudo ./publish-r2 apt) | tail -2 || die "upload to dl.slateinside.com failed"
 notify "📡 $app $new is on dl.slateinside.com" 2
 say "Copying to the GitHub mirror"
+ship_status mirror "Copying to the GitHub mirror"
 "$here/publish-github-local.sh" || notify "⚠️ GitHub mirror copy failed; dl.slateinside.com has $app $new" 4
 
 # ------------------------------------------------------ 5. commit the bump
+ship_status commit "Committing the version"
 cp "$work/$app/debian/changelog" "$dir/debian/changelog"
 repo=$(git -C "$dir" rev-parse --show-toplevel)
 git -C "$repo" add "$dir/debian/changelog"
@@ -190,4 +220,5 @@ git -C "$repo" -c user.name="SlateOS Team" -c user.email=bonjour@slateinside.com
     || notify "⚠️ $app $new is published but the version bump didn't push to GitHub" 4
 
 notify "🎉 Update shipped: $app $new ($msg). PCs get it on their next update check." 4
+ship_status done "Live" done
 say "Done: $app $new is live on channel(s): $channels"

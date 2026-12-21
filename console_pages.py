@@ -1,0 +1,415 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The Slate Console's pages beyond the ISO build: updates, services, the
+website and mirrors, the repos, and everything sent to the phone.
+
+Everything slow (the network, git, systemctl) is read on a worker thread
+every minute; the pages only draw what it found. Nothing here changes
+anything: the console watches, the tools act.
+"""
+import glob
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.request
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk, Pango  # noqa: E402
+
+SRC = os.path.expanduser("~/Desktop/SlateOS")
+STATE = os.path.expanduser("~/.local/state/slate")
+ACTIVITY = os.path.join(STATE, "activity.log")      # every phone push (notify-phone.sh)
+SHIP_STATUS = os.path.join(STATE, "ship-status.json")   # the update being shipped (ship-update.sh)
+SHIPS = os.path.join(STATE, "ships.jsonl")           # every update shipped
+VAULT_LOG = os.path.expanduser("~/Desktop/slateOS-vault/Log")
+APT = "/srv/publish/apt"
+CHANNELS = [("Stable", "resolute"), ("Public Beta", "resolute-public-beta"),
+            ("Beta", "resolute-beta"), ("Dev", "resolute-dev")]
+SERVICES = [
+    ("Account server", "slate-account-server.service", "system"),
+    ("Cloudflare tunnel", "cloudflared-slate.service", "system"),
+    ("Account backups", "slate-account-backup.timer", "system"),
+    ("Mail relay (msmtp)", None, None),
+]
+WEB = [
+    ("Website", "https://www.slateinside.com/"),
+    ("Download page", "https://www.slateinside.com/en/download/"),
+    ("Account server", "https://account.slateinside.com/healthz"),
+    ("Team list (API)", "https://account.slateinside.com/v1/team"),
+    ("Updates: dl.slateinside.com", "https://dl.slateinside.com/apt/dists/resolute/InRelease"),
+    ("Updates: GitHub mirror", "https://slate-inside.github.io/packages/dists/resolute/InRelease"),
+    ("ISO 1.0 on dl.slateinside.com", "https://dl.slateinside.com/iso/1.0/SHA256SUMS"),
+]
+GH = os.path.expanduser("~/.local/bin/gh")
+OK, WARN, BAD, IDLE = "#3f9b5a", "#d39b2a", "#c94a4a", "#8a8d94"
+
+
+def run(cmd, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def http(url, timeout=12):
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "slate-console"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read(400000)
+            return r.status, round((time.time() - t0) * 1000), body
+    except urllib.error.HTTPError as e:
+        return e.code, round((time.time() - t0) * 1000), b""
+    except Exception:
+        return 0, round((time.time() - t0) * 1000), b""
+
+
+def ago(t):
+    if not t:
+        return "-"
+    s = max(0, time.time() - t)
+    if s < 90:
+        return f"{int(s)} s ago"
+    if s < 5400:
+        return f"{int(s // 60)} min ago"
+    if s < 172800:
+        return f"{s / 3600:.1f} h ago"
+    return f"{int(s // 86400)} days ago"
+
+
+def esc(s):
+    return GLib.markup_escape_text(str(s))
+
+
+def dot(colour):
+    return f'<span foreground="{colour}">●</span>'
+
+
+# ------------------------------------------------------------- collectors
+def collect_services():
+    out = []
+    for name, unit, _ in SERVICES:
+        if unit is None:
+            ok = os.path.exists("/etc/msmtprc")
+            out.append((name, OK if ok else WARN, "configured" if ok else "not set up", ""))
+            continue
+        _, active = run(["systemctl", "is-active", unit])
+        _, since = run(["systemctl", "show", unit, "-p", "ActiveEnterTimestamp", "--value"])
+        extra = ""
+        if unit.endswith(".timer"):
+            _, last = run(["systemctl", "show", unit.replace(".timer", ".service"),
+                           "-p", "ExecMainExitTimestamp", "--value"])
+            _, res = run(["systemctl", "show", unit.replace(".timer", ".service"), "-p", "Result", "--value"])
+            _, nxt = run(["systemctl", "show", unit, "-p", "NextElapseUSecRealtime", "--value"])
+            extra = f"last run {last or '-'} ({res or '-'}), next {nxt or '-'}"
+            colour = OK if active == "active" and res in ("success", "") else BAD
+        else:
+            colour = OK if active == "active" else BAD
+        out.append((name, colour, active or "unknown", extra or (f"since {since}" if since else "")))
+    for name, pat in (("Heat guard", "heat-guard.sh"), ("Phone alerts for builds", "build-notify.sh"),
+                      ("ISO build", "build-iso-root.sh"), ("Update being shipped", "ship-update.sh")):
+        rc, _ = run(["pgrep", "-f", pat])
+        busy = rc == 0
+        colour = (OK if busy else IDLE) if name in ("ISO build", "Update being shipped") else (OK if busy else IDLE)
+        out.append((name, colour, "running" if busy else "not running", ""))
+    return out
+
+
+def collect_web():
+    out = []
+    bodies = {}
+    for name, url in WEB:
+        code, ms, body = http(url)
+        bodies[url] = body
+        colour = OK if code == 200 and ms < 3000 else WARN if code == 200 else BAD
+        out.append((name, colour, f"{code or 'no answer'} · {ms} ms", url))
+    a = bodies.get(WEB[4][1]) or b""
+    b = bodies.get(WEB[5][1]) or b""
+    if a and b:
+        same = a == b
+        out.append(("Mirrors in step", OK if same else WARN,
+                    "same signed tree" if same else "GitHub copy is behind dl.slateinside.com", ""))
+    rc, js = run([GH, "run", "list", "-R", "Slate-Inside/website", "-L", "1",
+                  "--json", "status,conclusion,headBranch,createdAt,displayTitle"])
+    if rc == 0 and js:
+        try:
+            r = json.loads(js)[0]
+            state = r.get("conclusion") or r.get("status")
+            colour = OK if state == "success" else WARN if r.get("status") != "completed" else BAD
+            out.append(("Website deploy (GitHub Actions)", colour,
+                        f"{state} · {r.get('headBranch')}", r.get("displayTitle", "")[:70]))
+        except (ValueError, IndexError):
+            pass
+    return out
+
+
+def collect_channels():
+    rows = []
+    for label, suite in CHANNELS:
+        rel = os.path.join(APT, "dists", suite, "Release")
+        try:
+            st = os.stat(rel)
+            date = ""
+            with open(rel, errors="replace") as f:
+                for line in f:
+                    if line.startswith("Date:"):
+                        date = line[5:].strip()
+                        break
+            pk = os.path.join(APT, "dists", suite, "main", "binary-amd64", "Packages")
+            n = 0
+            if os.path.exists(pk):
+                with open(pk, errors="replace") as f:
+                    n = sum(1 for line in f if line.startswith("Package:"))
+            rows.append((label, OK, f"{n} packages", f"signed {date or ago(st.st_mtime)}"))
+        except OSError:
+            rows.append((label, BAD, "not published", ""))
+    return rows
+
+
+def collect_repos():
+    rows = []
+    for d in sorted(glob.glob(os.path.join(SRC, "*", ".git"))):
+        repo = os.path.dirname(d)
+        name = os.path.basename(repo)
+        _, dirty = run(["git", "-C", repo, "status", "--porcelain"])
+        _, ahead = run(["git", "-C", repo, "rev-list", "--count", "@{u}..HEAD"])
+        _, last = run(["git", "-C", repo, "log", "-1", "--format=%ct\t%s"])
+        n_dirty = len([x for x in dirty.splitlines() if x.strip()])
+        try:
+            n_ahead = int(ahead or 0)
+        except ValueError:
+            n_ahead = 0
+        t, _, subject = last.partition("\t")
+        colour = OK if not n_dirty and not n_ahead else WARN
+        state = []
+        if n_dirty:
+            state.append(f"{n_dirty} changed file(s)")
+        if n_ahead:
+            state.append(f"{n_ahead} commit(s) not pushed")
+        rows.append((name, colour, ", ".join(state) or "in step with GitHub",
+                     f"{ago(int(t)) if t.isdigit() else '-'} · {subject[:70]}"))
+    return rows
+
+
+def read_activity(n=200):
+    try:
+        with open(ACTIVITY, errors="replace") as f:
+            lines = f.readlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines):
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) >= 3 and parts[0].isdigit():
+            out.append((int(parts[0]), parts[1], parts[2], parts[3] if len(parts) > 3 else "3"))
+    return out
+
+
+def read_ship():
+    try:
+        with open(SHIP_STATUS) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = None
+    hist = []
+    try:
+        with open(SHIPS) as f:
+            for line in f:
+                try:
+                    hist.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return st, list(reversed(hist[-50:]))
+
+
+# ------------------------------------------------------------- widgets
+class StatusList(Gtk.Box):
+    """Rows of  ● name  state  detail, replaced as a whole on each refresh."""
+
+    def __init__(self, title, hint=""):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        head = Gtk.Label(xalign=0)
+        head.set_markup(f"<b>{esc(title)}</b>" + (f"  <span alpha='65%'>{esc(hint)}</span>" if hint else ""))
+        self.pack_start(head, False, False, 0)
+        self.grid = Gtk.Grid(column_spacing=14, row_spacing=6)
+        self.pack_start(self.grid, False, False, 0)
+        self.set_rows([("…", IDLE, "checking", "")])
+
+    def set_rows(self, rows):
+        for c in self.grid.get_children():
+            self.grid.remove(c)
+        for i, (name, colour, state, detail) in enumerate(rows):
+            a = Gtk.Label(xalign=0)
+            a.set_markup(f"{dot(colour)}  {esc(name)}")
+            b = Gtk.Label(xalign=0)
+            b.set_markup(f"<b>{esc(state)}</b>")
+            c = Gtk.Label(xalign=0, selectable=True)
+            c.set_markup(f"<span alpha='65%'>{esc(detail)}</span>")
+            c.set_ellipsize(Pango.EllipsizeMode.END)
+            c.set_hexpand(True)
+            self.grid.attach(a, 0, i, 1, 1)
+            self.grid.attach(b, 1, i, 1, 1)
+            self.grid.attach(c, 2, i, 1, 1)
+        self.grid.show_all()
+
+
+def scrolled(child):
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    box.set_border_width(18)
+    for c in child:
+        box.pack_start(c, False, False, 0)
+    sw.add(box)
+    return sw
+
+
+# ------------------------------------------------------------- the pages
+class ConsolePages:
+    """Adds its pages to the build app's stack and keeps them current."""
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.lock = threading.Lock()
+        self.busy = False
+
+        # Updates
+        self.ship_head = Gtk.Label(xalign=0)
+        self.ship_head.set_line_wrap(True)
+        self.ship_bar = Gtk.ProgressBar(show_text=True)
+        self.ship_log = Gtk.Label(xalign=0, selectable=True)
+        self.ship_log.get_style_context().add_class("dim")
+        self.ship_log.set_line_wrap(True)
+        self.ship_hist = StatusList("Updates shipped", "newest first")
+        self.channels = StatusList("Update channels", "what installed PCs get, from /srv/publish/apt")
+        how = Gtk.Label(xalign=0, selectable=True)
+        how.set_markup("<span alpha='70%'>Ship an update:  <tt>slate-tools/ship-update.sh &lt;app&gt; \"what changed\"</tt></span>")
+        cur = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cur.pack_start(self._title("Update in progress"), False, False, 0)
+        for w in (self.ship_head, self.ship_bar, self.ship_log, how):
+            cur.pack_start(w, False, False, 0)
+        stack.add_titled(scrolled([cur, self.channels, self.ship_hist]), "updates", "Updates")
+
+        # Services
+        self.services = StatusList("Services on this laptop", "refreshed every minute")
+        stack.add_titled(scrolled([self.services]), "services", "Services")
+
+        # Website and mirrors
+        self.web = StatusList("Online", "checked from this laptop every minute")
+        stack.add_titled(scrolled([self.web]), "online", "Website & mirrors")
+
+        # Repos
+        self.repos = StatusList("Source repos", "Desktop/SlateOS, against what was last fetched")
+        stack.add_titled(scrolled([self.repos]), "repos", "Repos")
+
+        # Activity
+        self.activity = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.vault = Gtk.Label(xalign=0, selectable=True)
+        self.vault.set_line_wrap(True)
+        self.vault.get_style_context().add_class("dim")
+        stack.add_titled(scrolled([self._title("Everything sent to the phone"), self.activity,
+                                   self._title("Today in the vault log"), self.vault]),
+                         "activity", "Activity")
+
+        self.data = {}
+        self.refresh_local()
+        self.refresh_slow()
+        GLib.timeout_add(2000, self.refresh_local)
+        GLib.timeout_add_seconds(60, self.refresh_slow)
+
+    @staticmethod
+    def _title(text):
+        lab = Gtk.Label(xalign=0)
+        lab.set_markup(f"<b>{esc(text)}</b>")
+        return lab
+
+    # every 2 s: files on this disk only
+    def refresh_local(self):
+        st, hist = read_ship()
+        steps = ["version", "build", "packages", "sign", "upload", "mirror", "commit", "done"]
+        if st and st.get("state") == "running":
+            i = steps.index(st["step"]) if st.get("step") in steps else 0
+            self.ship_head.set_markup(
+                f"{dot(WARN)}  <b>{esc(st.get('app'))} {esc(st.get('version'))}</b>: {esc(st.get('message'))}\n"
+                f"<span alpha='70%'>step: {esc(st.get('label', st.get('step')))} · started {ago(st.get('started'))}"
+                f" · channels: {esc(st.get('channels'))}</span>")
+            self.ship_bar.set_fraction(i / (len(steps) - 1))
+            self.ship_bar.set_text(f"step {i + 1} of {len(steps) - 1}")
+            self.ship_bar.show()
+            tail = ""
+            try:
+                with open(st.get("log", ""), errors="replace") as f:
+                    tail = "".join(f.readlines()[-6:])
+            except OSError:
+                pass
+            self.ship_log.set_text(tail.strip()[-900:])
+        else:
+            last = st or {}
+            if last:
+                colour = OK if last.get("state") == "done" else BAD if last.get("state") == "failed" else IDLE
+                self.ship_head.set_markup(
+                    f"{dot(colour)}  Nothing shipping now. Last: <b>{esc(last.get('app'))} {esc(last.get('version'))}</b>"
+                    f" {esc(last.get('state'))} {ago(last.get('ended') or last.get('started'))}"
+                    + (f"\n<span foreground='{BAD}'>{esc(last.get('error'))}</span>" if last.get("error") else ""))
+            else:
+                self.ship_head.set_markup(f"{dot(IDLE)}  Nothing shipping now.")
+            self.ship_bar.hide()
+            self.ship_log.set_text("")
+        self.ship_hist.set_rows([
+            (f"{h.get('app')} {h.get('version')}", OK if h.get("state") == "done" else BAD,
+             h.get("state", ""), f"{ago(h.get('ended'))} · {h.get('channels')} · {h.get('message')}")
+            for h in hist] or [("none yet", IDLE, "", "")])
+
+        for c in self.activity.get_children():
+            self.activity.remove(c)
+        for t, title, msg, prio in read_activity(150):
+            lab = Gtk.Label(xalign=0)
+            lab.set_line_wrap(True)
+            colour = BAD if prio == "5" else WARN if prio == "4" else IDLE
+            lab.set_markup(f"<span alpha='65%'>{time.strftime('%a %H:%M', time.localtime(t))}</span>  "
+                           f"{dot(colour)} <b>{esc(title)}</b>  {esc(msg)}")
+            self.activity.add(lab)
+        if not self.activity.get_children():
+            self.activity.add(Gtk.Label(label="Nothing yet: pushes are listed here from now on.", xalign=0))
+        self.activity.show_all()
+        today = os.path.join(VAULT_LOG, time.strftime("%Y-%m-%d") + ".md")
+        try:
+            with open(today, errors="replace") as f:
+                lines = [x.rstrip() for x in f if x.startswith("- ")][-25:]
+            self.vault.set_text("\n".join(reversed(lines)) or "(empty)")
+        except OSError:
+            self.vault.set_text("(no log for today yet)")
+        return True
+
+    # every minute: network, systemd, git, on a worker thread
+    def refresh_slow(self):
+        if self.busy:
+            return True
+        self.busy = True
+
+        def work():
+            data = {}
+            for key, fn in (("services", collect_services), ("channels", collect_channels),
+                            ("repos", collect_repos), ("web", collect_web)):
+                try:
+                    data[key] = fn()
+                except Exception as e:  # a page shows the error instead of the console dying
+                    data[key] = [("error", BAD, type(e).__name__, str(e)[:120])]
+            GLib.idle_add(self.show_slow, data)
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def show_slow(self, data):
+        self.busy = False
+        self.services.set_rows(data["services"])
+        self.channels.set_rows(data["channels"])
+        self.repos.set_rows(data["repos"])
+        self.web.set_rows(data["web"])
+        return False

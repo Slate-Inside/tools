@@ -585,7 +585,7 @@ class App:
         self.peak = 0
         self.times = {}
 
-        self.win = Gtk.Window(title="SlateOS ISO build")
+        self.win = Gtk.Window(title="Slate Console")
         self.win.set_default_size(1280, 820)
         if os.path.exists(ICON):
             try:
@@ -606,11 +606,15 @@ class App:
         body.pack_start(self.stack, True, True, 0)
         self.win.add(body)
 
-        self.stack.add_titled(self.page_overview(), "overview", "Overview")
+        self.stack.add_titled(self.page_overview(), "overview", "ISO build")
         self.stack.add_titled(self.page_log(), "log", "Build log")
         self.stack.add_titled(self.page_system(), "system", "This PC")
         self.stack.add_titled(self.page_timeline(), "timeline", "Timeline")
         self.stack.add_titled(self.page_isos(), "isos", "ISO files")
+        # the rest of Slate: updates, services, website and mirrors, repos, activity
+        sys.path.insert(0, TOOLS)
+        import console_pages
+        self.console = console_pages.ConsolePages(self.stack)
         self.shortcuts()
 
         self.win.show_all()
@@ -649,7 +653,7 @@ class App:
 
     def build_header(self):
         hb = Gtk.HeaderBar(show_close_button=True)
-        hb.set_title("SlateOS ISO build")
+        hb.set_title("Slate Console")
         self.hb = hb
         if os.path.exists(ICON):
             try:
@@ -1555,7 +1559,7 @@ class App:
         self.bar.set_fraction(max(0.0, min(1.0, pct / 100)))
         self.pct.set_text(f"{int(pct)}%")
         active = state in ("running", "paused")
-        self.win.set_title(f"{int(pct)}% · SlateOS ISO build" if active else f"{label.title()} · SlateOS ISO build")
+        self.win.set_title(f"{int(pct)}% · Slate Console" if active else f"{label.title()} · Slate Console")
         self.hb.set_subtitle(f"{label.title()}  ·  {int(pct)}%  ·  step {idx + 1} of {n}")
         if state == "done":
             txt = f"Took <b>{hms(end_t - started)}</b>  ({clock(started)} to {clock(end_t)})"
@@ -1938,7 +1942,7 @@ def start(mode, parent=None):
 
 def main():
     GLib.set_prgname(APP_ID)
-    GLib.set_application_name("SlateOS ISO build")
+    GLib.set_application_name("Slate Console")
     args = sys.argv[1:]
     if args[:1] == ["--start"]:
         if not start(args[1] if len(args) > 1 else "test"):
