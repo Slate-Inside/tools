@@ -1,0 +1,32 @@
+[Unit]
+Description=SlateOS Team page: Discord pictures
+After=network-online.target postgresql.service slate-account-server.service
+Wants=network-online.target
+
+[Service]
+User=slate-account
+Group=slate-account
+EnvironmentFile=/etc/slate-account/server.env
+# the Slate AI bot's token; systemd reads it as root, nothing is copied
+EnvironmentFile=/home/will/.claude/channels/discord/.env
+UnsetEnvironment=SLATE_ACCOUNT_TOTP_KEY
+ExecStart=/usr/bin/python3 -I /opt/slate-team-discord/slate-team-discord.py
+Restart=always
+RestartSec=30
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
