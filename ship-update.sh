@@ -173,7 +173,8 @@ for s in $suites; do
     (cd "$tools" && sudo ./publish-repo --debs "$staged" --suite "$s") | tail -3 \
         || die "signing the $s channel failed"
 done
-sudo rsync -a --delete "$staged/" "$master/"
+sudo find "$master" -maxdepth 1 -name '*.deb' -delete
+sudo cp "$staged"/*.deb "$master/"
 say "Uploading to dl.slateinside.com"
 (cd "$tools" && sudo ./publish-r2 apt) | tail -2 || die "upload to dl.slateinside.com failed"
 notify "📡 $app $new is on dl.slateinside.com" 2
