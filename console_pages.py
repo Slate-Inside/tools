@@ -228,6 +228,112 @@ def read_ship():
     return st, list(reversed(hist[-50:]))
 
 
+
+# ------------------------------------------------------------- release
+RELEASES = "/srv/publish/release"
+UPLOAD_MBPS = 5.0          # measured to R2 from this laptop, 2026-12-20
+RELEASE_APPS = ["base", "installer", "settings", "store"]
+
+
+def latest_release():
+    best = None
+    for f in glob.glob(os.path.join(RELEASES, "*", "release.json")):
+        try:
+            with open(f) as fh:
+                r = json.load(fh)
+            r["_dir"] = os.path.dirname(f)
+            if best is None or os.path.getmtime(f) > best["_mtime"]:
+                r["_mtime"] = os.path.getmtime(f)
+                best = r
+        except (OSError, ValueError):
+            pass
+    return best
+
+
+def head(url, timeout=12):
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "slate-console"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, int(r.headers.get("Content-Length") or 0)
+    except urllib.error.HTTPError as e:
+        return e.code, 0
+    except Exception:
+        return 0, 0
+
+
+def collect_release():
+    """The release checklist, each step checked for real, with the time left."""
+    rel = latest_release()
+    if not rel:
+        return None
+    ver, iso, size = rel["release"], rel["iso"], rel.get("size", 0)
+    st, hist = read_ship()
+    marker = f"SlateOS {ver}"
+    shipped = {h.get("app") for h in hist if h.get("state") == "done" and marker in (h.get("message") or "")}
+    durations = [h["ended"] - h["started"] for h in hist
+                 if h.get("state") == "done" and h.get("ended") and h.get("started")
+                 and 60 < h["ended"] - h["started"] < 7200]
+    per_app = (sum(durations) / len(durations)) if durations else 900
+    shipping = st and st.get("state") == "running"
+    rc_ship, _ = run(["pgrep", "-f", "ship-update.sh"])
+    steps = []
+    left = 0.0
+
+    missing = [a for a in RELEASE_APPS if a not in shipped]
+    if not missing:
+        steps.append(("1.0 updates shipped", OK, "done", ", ".join(RELEASE_APPS)))
+    else:
+        busy = rc_ship == 0
+        if busy and shipping and st.get("app") in missing:
+            done_part = max(0, time.time() - st.get("started", time.time()))
+            left += max(60, per_app - done_part) + per_app * (len(missing) - 1)
+        else:
+            left += per_app * len(missing)
+        steps.append(("1.0 updates shipped", WARN if busy else IDLE,
+                      "shipping" if busy else "waiting",
+                      f"still to do: {', '.join(missing)} (~{per_app / 60:.0f} min each)"))
+
+    signed = os.path.exists(os.path.join(rel["_dir"], "SHA256SUMS.asc"))
+    steps.append(("Release files signed", OK if signed else IDLE, "done" if signed else "waiting",
+                  f"{iso}, {size / 1e9:.2f} GB, sha256 {rel.get('sha256', '')[:12]}…"))
+    if not signed:
+        left += 300
+
+    url = rel.get("urls", {}).get("r2", "")
+    code, length = head(url) if url else (0, 0)
+    up_busy = run(["pgrep", "-f", "publish-r2 all"])[0] == 0
+    on_r2 = code == 200 and (not size or length == size)
+    iso_min = size / (UPLOAD_MBPS * 1e6) / 60 if size else 10
+    steps.append(("ISO on dl.slateinside.com", OK if on_r2 else WARN if up_busy else IDLE,
+                  "live" if on_r2 else "uploading" if up_busy else "waiting",
+                  url + ("" if on_r2 else f"  (~{iso_min:.0f} min upload)")))
+    if not on_r2:
+        left += iso_min * 60
+
+    rc, out = run([GH, "release", "view", f"v{ver}", "-R", "Slate-Inside/releases", "--json", "assets"])
+    gh_ok = False
+    if rc == 0:
+        try:
+            gh_ok = len(json.loads(out).get("assets", [])) >= len(rel.get("parts", [])) + 2
+        except ValueError:
+            pass
+    gh_busy = run(["pgrep", "-f", "gh release (create|upload)"])[0] == 0
+    steps.append(("GitHub release (backup download)", OK if gh_ok else WARN if gh_busy else IDLE,
+                  "live" if gh_ok else "uploading" if gh_busy else "waiting",
+                  f"github.com/Slate-Inside/releases/releases/tag/v{ver}"))
+    if not gh_ok:
+        left += iso_min * 60 * 1.3
+
+    code, _, body = http("https://www.slateinside.com/en/download/")
+    page_ok = code == 200 and iso.encode() in body
+    steps.append(("Download page on slateinside.com", OK if page_ok else IDLE,
+                  "live" if page_ok else "waiting", "www.slateinside.com/en/download/"))
+    if not page_ok:
+        left += 240
+
+    return {"version": ver, "title": rel.get("title", ver), "steps": steps, "left": left,
+            "live": all(s[1] == OK for s in steps)}
+
 # ------------------------------------------------------------- widgets
 class StatusList(Gtk.Box):
     """Rows of  ● name  state  detail, replaced as a whole on each refresh."""
@@ -295,6 +401,19 @@ class ConsolePages:
         for w in (self.ship_head, self.ship_bar, self.ship_log, how):
             cur.pack_start(w, False, False, 0)
         stack.add_titled(scrolled([cur, self.channels, self.ship_hist]), "updates", "Updates")
+
+        # Release
+        self.rel_head = Gtk.Label(xalign=0)
+        self.rel_head.get_style_context().add_class("big")
+        self.rel_eta = Gtk.Label(xalign=0)
+        self.rel_bar = Gtk.ProgressBar(show_text=True)
+        self.rel_steps = StatusList("Steps", "each one checked for real every minute")
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for w in (self.rel_head, self.rel_eta, self.rel_bar):
+            top.pack_start(w, False, False, 0)
+        stack.add_titled(scrolled([top, self.rel_steps]), "release", "Release")
+        self.rel_head.set_text("Release")
+        self.rel_eta.set_text("checking…")
 
         # Services
         self.services = StatusList("Services on this laptop", "refreshed every minute")
@@ -396,7 +515,7 @@ class ConsolePages:
         def work():
             data = {}
             for key, fn in (("services", collect_services), ("channels", collect_channels),
-                            ("repos", collect_repos), ("web", collect_web)):
+                            ("repos", collect_repos), ("web", collect_web), ("release", collect_release)):
                 try:
                     data[key] = fn()
                 except Exception as e:  # a page shows the error instead of the console dying
@@ -412,4 +531,23 @@ class ConsolePages:
         self.channels.set_rows(data["channels"])
         self.repos.set_rows(data["repos"])
         self.web.set_rows(data["web"])
+        rel = data.get("release")
+        if isinstance(rel, dict):
+            done = sum(1 for x in rel["steps"] if x[1] == OK)
+            self.rel_head.set_text(f"{rel['title']}: " + ("live 🎉" if rel["live"] else "on its way"))
+            if rel["live"]:
+                self.rel_eta.set_markup(f"{dot(OK)}  Everything is public.")
+            else:
+                m = int(rel["left"] // 60)
+                eta = time.strftime("%H:%M", time.localtime(time.time() + rel["left"]))
+                self.rel_eta.set_markup(f"About <b>{m // 60} h {m % 60:02d} min</b> left · live around <b>{eta}</b>"
+                                        if m >= 60 else f"About <b>{m} min</b> left · live around <b>{eta}</b>")
+            self.rel_bar.set_fraction(done / len(rel["steps"]))
+            self.rel_bar.set_text(f"{done} of {len(rel['steps'])} steps")
+            self.rel_steps.set_rows(rel["steps"])
+        elif rel is None:
+            self.rel_head.set_text("No release prepared")
+            self.rel_eta.set_text("iso/tools/release-files makes one from a built ISO.")
+        else:
+            self.rel_steps.set_rows(rel)
         return False
