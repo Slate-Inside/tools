@@ -162,7 +162,10 @@ else
     sudo cp -L /etc/resolv.conf "$devroot/etc/resolv.conf"
     sudo mount -t proc proc "$devroot/proc"
     sudo mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts "$devroot/dev/pts"
+    # link-time optimisation needs ~2 GB per job: 7 at once ran this 7 GB laptop out of memory
+    mem_gb=$(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
     jobs=$(( $(nproc) > 2 ? $(nproc) - 1 : 1 ))
+    [ $(( mem_gb / 2 )) -lt $jobs ] && jobs=$(( mem_gb / 2 > 0 ? mem_gb / 2 : 1 ))
     sudo chroot "$devroot" /usr/bin/env -i HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive \
         DEB_BUILD_OPTIONS="parallel=$jobs" DEB_LDFLAGS_APPEND="-flto=$jobs" \
         SLATE_THEME_QML_DIR=/build/theme-qml PATH=/usr/sbin:/usr/bin:/sbin:/bin sh -ec "
