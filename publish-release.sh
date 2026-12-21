@@ -23,7 +23,9 @@ dir=/srv/publish/release/$rel
 [ -f "$dir/release.json" ] || die "no prepared release $rel (run iso/tools/release-files)"
 iso=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["iso"])' "$dir/release.json")
 title=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["title"])' "$dir/release.json")
-pgrep -f 'ship-update.sh' >/dev/null && die "an update is still being shipped: wait for it"
+# an update being shipped also uploads to R2: wait for it, unless told the timing is safe
+[ -n "${SLATE_RELEASE_WITH_SHIP:-}" ] || ! pgrep -f 'ship-update.sh' >/dev/null \
+    || die "an update is still being shipped: wait for it (or SLATE_RELEASE_WITH_SHIP=1)"
 
 # 1. dl.slateinside.com
 notify "🚀 $title: uploading the ISO to dl.slateinside.com (~10 min)"
@@ -39,7 +41,14 @@ notes=$dir/release-notes-$rel.md
 [ -f "$dir/release-notes-$rel.fr.md" ] && files+=("$dir/release-notes-$rel.fr.md")
 [ -f "$notes" ] && files+=("$notes")
 notify "🚀 $title: uploading the GitHub release (~15 min)"
-if "$gh" release view "$tag" -R Slate-Inside/releases >/dev/null 2>&1; then
+have=$("$gh" release view "$tag" -R Slate-Inside/releases --json assets -q '.assets[] | "\(.name) \(.size)"' 2>/dev/null || true)
+missing=0
+for f in "${files[@]}"; do
+    grep -qx "$(basename "$f") $(stat -c %s "$f")" <<<"$have" || missing=1
+done
+if [ -n "$have" ] && [ $missing = 0 ]; then
+    echo "GitHub release $tag already has every file"
+elif "$gh" release view "$tag" -R Slate-Inside/releases >/dev/null 2>&1; then
     "$gh" release upload "$tag" -R Slate-Inside/releases --clobber "${files[@]}" || die "GitHub release upload failed"
 else
     "$gh" release create "$tag" -R Slate-Inside/releases --title "$title" \
