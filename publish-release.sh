@@ -58,7 +58,18 @@ done
 if [ -n "$have" ] && [ $missing = 0 ]; then
     echo "GitHub release $tag already has every file"
 elif "$gh" release view "$tag" -R Slate-Inside/releases >/dev/null 2>&1; then
-    "$gh" release upload "$tag" -R Slate-Inside/releases --clobber "${files[@]}" || die "GitHub release upload failed"
+    # one file at a time, with retries: big parts can time out on a slow upload
+    for f in "${files[@]}"; do
+        grep -qx "$(basename "$f") $(stat -c %s "$f")" <<<"$have" && continue
+        ok=0
+        for try in 1 2 3 4; do
+            "$gh" release upload "$tag" -R Slate-Inside/releases --clobber "$f" && { ok=1; break; }
+            echo "upload of $(basename "$f") failed (try $try), retrying in 60 s"; sleep 60
+        done
+        [ $ok = 1 ] || die "GitHub release upload of $(basename "$f") failed"
+    done
+    "$gh" release edit "$tag" -R Slate-Inside/releases --draft=false --latest >/dev/null \
+        || die "publishing the GitHub release failed"
 else
     "$gh" release create "$tag" -R Slate-Inside/releases --title "$title" \
         ${notes:+--notes-file "$notes"} --latest "${files[@]}" || die "GitHub release failed"
